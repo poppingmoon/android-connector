@@ -50,7 +50,11 @@ internal object InternalPushServiceConnection {
                 connected = false
                 binding = false
                 mService = null
-                context.unbindService(connection)
+                try {
+                    context.unbindService(connection)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Got an exception while unbinding service", e)
+                }
             }
         }
         synchronized(this) {
