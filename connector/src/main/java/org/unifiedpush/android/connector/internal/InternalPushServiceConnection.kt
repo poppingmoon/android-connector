@@ -13,12 +13,16 @@ import org.unifiedpush.android.connector.data.PushEndpoint
 import org.unifiedpush.android.connector.data.PushMessage
 import java.util.LinkedList
 import java.util.Timer
+import java.util.TimerTask
 import kotlin.concurrent.schedule
 
 internal object InternalPushServiceConnection {
 
     /** Static instance of the [PushService] */
-    private lateinit var mService: PushService
+    private var mService: PushService? = null
+
+    /** Scheduled task to unbind PushService 5 secs after *last* received event */
+    private var unbindTask: TimerTask? = null
 
     /**
      * If we are binding to [PushService.PushBinder] to store the [PushService]
@@ -36,13 +40,36 @@ internal object InternalPushServiceConnection {
      */
     private var eventsQueue = LinkedList<Event>()
 
+    /**
+     * Remove previous scheduled unbinding task and schedule a new one to run in 5 seconds
+     */
+    private fun scheduleUnbind(context: Context) {
+        val task = Timer().schedule(5_000L) {
+            Log.d(TAG, "Unbinding")
+            synchronized(this@InternalPushServiceConnection) {
+                connected = false
+                binding = false
+                mService = null
+                try {
+                    context.unbindService(connection)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Got an exception while unbinding service", e)
+                }
+            }
+        }
+        synchronized(this) {
+            unbindTask?.cancel()
+            unbindTask = task
+        }
+    }
+
     private val connection = object : ServiceConnection {
 
         override fun onServiceConnected(className: ComponentName, service: IBinder) {
             Log.d(TAG, "Service is connected")
             val binder = service as PushService.PushBinder
-            mService = binder.getService()
             synchronized(this@InternalPushServiceConnection) {
+                mService = binder.getService()
                 connected = true
                 binding = false
             }
@@ -54,13 +81,13 @@ internal object InternalPushServiceConnection {
             synchronized(this@InternalPushServiceConnection) {
                 connected = false
                 binding = false
+                mService = null
             }
         }
     }
 
     /**
-     * Bind to [PushService] with application context to store it in a static object,
-     * and unbind 10 second later
+     * Bind to [PushService] with application context to store it in a static object
      */
     private fun bind(context: Context) {
         Log.d(TAG, "Binding to PushService")
@@ -70,10 +97,6 @@ internal object InternalPushServiceConnection {
             `package` = context.packageName
         }.also { intent ->
             context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
-        }
-        Timer().schedule(10_000L) {
-            Log.d(TAG, "Unbinding")
-            context.unbindService(connection)
         }
     }
 
@@ -85,17 +108,24 @@ internal object InternalPushServiceConnection {
         class TempUnavailable(val instance: String): Event()
 
         fun handle() {
+            val service = mService ?: run {
+                Log.e(TAG, "Trying to handle $this without Service!")
+                return
+            }
             when (this) {
-                is Message -> mService.onMessage(message, instance)
-                is NewEndpoint -> mService.onNewEndpoint(endpoint, instance)
-                is RegistrationFailed -> mService.onRegistrationFailed(reason, instance)
-                is Unregistered -> mService.onUnregistered(instance)
-                is TempUnavailable -> mService.onTempUnavailable(instance)
+                is Message -> service.onMessage(message, instance)
+                is NewEndpoint -> service.onNewEndpoint(endpoint, instance)
+                is RegistrationFailed -> service.onRegistrationFailed(reason, instance)
+                is Unregistered -> service.onUnregistered(instance)
+                is TempUnavailable -> service.onTempUnavailable(instance)
             }
         }
     }
 
     fun sendEvent(context: Context, event: Event) {
+        // We first (re-)schedule the unbinder,
+        // to cancel a potential unbinding task that may start now
+        scheduleUnbind(context)
         var shouldBind = false
         var connected: Boolean
         synchronized(this) {
